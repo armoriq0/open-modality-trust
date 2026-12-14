@@ -730,14 +730,10 @@ def test_batch_refresh_stale_slot_rejects_entire_batch(case, stale):
     )
     before = state(gateway)
     with pytest.raises(Denied, match="challenge-replaced"):
-        gateway.refresh_challenges(
-            action, original["interaction_id"], expected_nonces=batch_nonces(original)
-        )
+        gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(original))
     assert state(gateway) == before
     # Neither current slot was retired by the failed batch.
-    gateway.refresh_challenges(
-        action, original["interaction_id"], expected_nonces=batch_nonces(current)
-    )
+    gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(current))
 
 
 @pytest.mark.parametrize("invalid", [{}, {"voice": "nonce"}, {"sight": ""}, ["sight"]])
@@ -760,9 +756,7 @@ def test_batch_refresh_second_insert_failure_rolls_back_both(case):
             "BEGIN SELECT RAISE(ABORT, 'fail second insert'); END"
         )
     with pytest.raises(sqlite3.IntegrityError, match="fail second insert"):
-        gateway.refresh_challenges(
-            action, original["interaction_id"], expected_nonces=batch_nonces(original)
-        )
+        gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(original))
     assert state(gateway) == before
     commit(case)
 
