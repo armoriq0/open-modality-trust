@@ -509,3 +509,176 @@ def test_failed_cancellation_does_not_change_interaction(case):
         gateway.cancel_interaction(challenges["interaction_id"])
     assert state(gateway) == before
     commit(case)
+
+
+@pytest.mark.parametrize("modality", ["sight", "tactile"])
+def test_refresh_reacquires_only_selected_leg(case, modality):
+    gateway, action, original, _, evidence, now, display, controller, _ = case
+    before = state(gateway)
+    other = "tactile" if modality == "sight" else "sight"
+    now[0] += 5
+    replacement = gateway.refresh_challenge(
+        action, original["interaction_id"], modality, expected_nonce=original["challenges"][modality]["nonce"]
+    )
+    assert replacement["interaction_id"] == original["interaction_id"]
+    assert replacement["profile_digest"] == original["profile_digest"]
+    assert replacement["challenges"][other] == original["challenges"][other]
+    new = replacement["challenges"][modality]
+    assert new["nonce"] != original["challenges"][modality]["nonce"]
+    assert new["issued_at"] == now[0]
+    assert new["expires_at"] == original["challenges"][modality]["expires_at"]
+    assert state(gateway)["grants"] == before["grants"]
+    assert not gateway.effects()
+    with pytest.raises(Denied, match="challenge-set-mismatch"):
+        commit(case)
+    with pytest.raises(Denied, match="challenge-replaced"):
+        gateway.refresh_challenge(
+            action,
+            original["interaction_id"],
+            modality,
+            expected_nonce=original["challenges"][modality]["nonce"],
+        )
+    # Only the selected modality's signed response is replaced.
+    if modality == "sight":
+        from openast.handoff import respond
+
+        changed = respond(display, new, action, {"ready": True}, now=now[0])
+    else:
+        from openatt.handoff import respond
+
+        changed = respond(controller, new, action, simulate(new), now=now[0])
+    updated = {**evidence, modality: changed}
+    restarted = CompositionGateway(
+        gateway.database,
+        audience=gateway.audience,
+        attesters=gateway.attesters,
+        delegators=gateway.delegators,
+        clock=gateway.clock,
+    )
+    receipt = restarted.commit_composition(updated, case[3], action, original["interaction_id"])
+    assert receipt["evidence_digest"] == digest({m: digest(unpack(e)) for m, e in updated.items()})
+    assert len(restarted.effects()) == 1
+    with pytest.raises(Denied, match="unknown-or-consumed-interaction"):
+        restarted.refresh_challenge(action, original["interaction_id"], modality, expected_nonce=new["nonce"])
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("cancel", "interaction-cancelled"),
+        ("expiry", "expired-at-refresh"),
+        ("policy", "profile-or-action-mismatch"),
+        ("action", "profile-or-action-mismatch"),
+    ],
+)
+def test_refresh_cannot_resurrect_invalid_interaction(case, change, reason):
+    gateway, action, original, _, _, now, *_ = case
+    if change == "cancel":
+        gateway.cancel_interaction(original["interaction_id"])
+    elif change == "expiry":
+        now[0] += 30
+    elif change == "policy":
+        gateway.configure_policy(policy_version="new-policy")
+    else:
+        action = Action(**{**action.document, "purpose": "different-purpose"})
+    before = state(gateway)
+    with pytest.raises(Denied, match=reason):
+        gateway.refresh_challenge(
+            action,
+            original["interaction_id"],
+            "sight",
+            expected_nonce=original["challenges"]["sight"]["nonce"],
+        )
+    assert state(gateway) == before
+    assert not gateway.effects()
+
+
+def test_refresh_during_appraisal_invalidates_commit(case, monkeypatch):
+    from openatt import protocol
+
+    gateway, action, original, *_ = case
+    appraise = protocol.appraise
+
+    def refresh(*args):
+        result = appraise(*args)
+        gateway.refresh_challenge(
+            action,
+            original["interaction_id"],
+            "sight",
+            expected_nonce=original["challenges"]["sight"]["nonce"],
+        )
+        return result
+
+    monkeypatch.setattr(protocol, "appraise", refresh)
+    with pytest.raises(Denied, match="unknown-or-consumed-interaction"):
+        commit(case)
+    assert state(gateway)["grants"] == [(0,)]
+    assert not gateway.effects()
+
+
+def test_refresh_rollback_preserves_original_evidence(case):
+    gateway, action, original, *_ = case
+    before = state(gateway)
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_refresh BEFORE UPDATE ON interactions BEGIN SELECT RAISE(ABORT, 'fail'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        gateway.refresh_challenge(
+            action,
+            original["interaction_id"],
+            "sight",
+            expected_nonce=original["challenges"]["sight"]["nonce"],
+        )
+    assert state(gateway) == before
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("DROP TRIGGER fail_refresh")
+    commit(case)
+
+
+def test_retained_leg_is_rechecked_for_revocation(case):
+    gateway, action, original, _, evidence, _, display, controller, _ = case
+    updated = gateway.refresh_challenge(
+        action, original["interaction_id"], "sight", expected_nonce=original["challenges"]["sight"]["nonce"]
+    )
+    fresh_sight = responses(display, controller, action, updated["challenges"])["sight"]
+    gateway.revoke_issuer(controller.issuer)
+    with pytest.raises(Denied, match="issuer-revoked"):
+        commit(case, evidence={**evidence, "sight": fresh_sight})
+    assert state(gateway)["grants"] == [(0,)]
+    assert not gateway.effects()
+
+
+def test_concurrent_refresh_and_commit_are_serialized(case):
+    gateway, action, original, *_ = case
+    barrier = threading.Barrier(2)
+
+    def refresh():
+        barrier.wait(timeout=10)
+        try:
+            gateway.refresh_challenge(
+                action,
+                original["interaction_id"],
+                "sight",
+                expected_nonce=original["challenges"]["sight"]["nonce"],
+            )
+            return True
+        except Denied as error:
+            assert str(error) == "unknown-or-consumed-interaction"
+            return False
+
+    def attempt():
+        barrier.wait(timeout=10)
+        try:
+            commit(case)
+            return True
+        except Denied as error:
+            assert str(error) in {"challenge-set-mismatch", "unknown-or-consumed-interaction"}
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        refresh_result, commit_result = pool.submit(refresh), pool.submit(attempt)
+        refreshed, committed = refresh_result.result(), commit_result.result()
+    assert refreshed != committed
+    assert len(gateway.effects()) == int(committed)
+    assert state(gateway)["grants"] == [(int(committed),)]
