@@ -189,6 +189,7 @@ class CompositionGateway(Gateway):
                 CREATE TABLE IF NOT EXISTS interactions (
                     id TEXT PRIMARY KEY, document BLOB NOT NULL, profile BLOB NOT NULL,
                     consumed INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS cancelled_interactions (id TEXT PRIMARY KEY);
             """)
             connection.execute(
                 "INSERT OR IGNORE INTO composition_policy VALUES (1, ?)", (canonical(initial),)
@@ -279,6 +280,28 @@ class CompositionGateway(Gateway):
             connection.commit()
             return result
 
+    def cancel_interaction(self, interaction_id: str) -> bool:
+        """Cancel an existing interaction at the trusted application boundary.
+
+        True means cancelled (including a repeated cancellation); False means a
+        receipt already committed. Unknown or foreign-audience IDs are denied.
+        This invalidates only the interaction, not its independently scoped grant.
+        """
+        identifier(interaction_id)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT profile, consumed FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+            if row is None or unpack(row[0])["audience"] != self.audience:
+                raise Denied("unknown-interaction")
+            if row[1]:
+                connection.commit()
+                return False
+            connection.execute("INSERT OR IGNORE INTO cancelled_interactions VALUES (?)", (interaction_id,))
+            connection.commit()
+            return True
+
     def _composition_grant(self, token):
         try:
             protected = verify(token, self.delegators, "composition-grant")
@@ -348,6 +371,10 @@ class CompositionGateway(Gateway):
                 if row is None:
                     raise Denied("unknown-interaction")
                 encoded_set, encoded_profile = row
+                if connection.execute(
+                    "SELECT 1 FROM cancelled_interactions WHERE id=?", (interaction_id,)
+                ).fetchone():
+                    raise Denied("interaction-cancelled")
                 profile = self._profile(connection, action)
             if encoded_profile != canonical(profile.document):
                 raise Denied("profile-or-action-mismatch")
@@ -399,6 +426,10 @@ class CompositionGateway(Gateway):
             ).fetchone()
             if row is None or row[0] != encoded_set or row[1] != encoded_profile or row[2]:
                 raise Denied("unknown-or-consumed-interaction")
+            if connection.execute(
+                "SELECT 1 FROM cancelled_interactions WHERE id=?", (interaction_id,)
+            ).fetchone():
+                raise Denied("interaction-cancelled")
             if not scope["issued_at"] <= now < scope["expires_at"]:
                 raise Denied("expired-at-commit")
             for challenge in expected["challenges"].values():

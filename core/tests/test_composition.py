@@ -390,3 +390,122 @@ def test_bounded_challenge_lifetime_and_distinct_roots(case, tmp_path):
             },
             delegators={"owner": case[8].public_key},
         )
+
+
+def test_cancelled_interaction_is_durable_and_does_not_consume_grant(case):
+    gateway, action, challenges, token, evidence, _, display, controller, _ = case
+    interaction = challenges["interaction_id"]
+    before = state(gateway)
+    assert gateway.cancel_interaction(interaction) is True
+    assert gateway.cancel_interaction(interaction) is True
+    assert state(gateway) == before
+    restarted = CompositionGateway(
+        gateway.database,
+        audience=gateway.audience,
+        attesters=gateway.attesters,
+        delegators=gateway.delegators,
+        clock=gateway.clock,
+    )
+    with pytest.raises(Denied, match="interaction-cancelled"):
+        restarted.commit_composition(evidence, token, action, interaction)
+    assert not restarted.effects()
+    assert state(restarted) == before
+
+    # A new exact-profile interaction still needs fresh evidence on both legs.
+    fresh = restarted.challenge_set(action)
+    with pytest.raises(Denied, match="challenge-set-mismatch"):
+        restarted.commit_composition(evidence, token, action, fresh["interaction_id"])
+    new_evidence = responses(display, controller, action, fresh["challenges"])
+    restarted.commit_composition(new_evidence, token, action, fresh["interaction_id"])
+    assert len(restarted.effects()) == 1
+    with pytest.raises(Denied, match="interaction-cancelled"):
+        restarted.commit_composition(evidence, token, action, interaction)
+
+
+def test_cancel_after_commit_does_not_retract_receipt(case):
+    gateway, _, challenges, *_ = case
+    receipt = commit(case)
+    before = state(gateway)
+    assert gateway.cancel_interaction(challenges["interaction_id"]) is False
+    assert gateway.cancel_interaction(challenges["interaction_id"]) is False
+    assert gateway.effects() == [receipt]
+    assert state(gateway) == before
+
+
+def test_cancel_unknown_or_foreign_interaction_is_denied(case):
+    gateway, _, challenges, *_ = case
+    with pytest.raises(Denied, match="unknown-interaction"):
+        gateway.cancel_interaction("not-issued")
+    foreign = CompositionGateway(
+        gateway.database,
+        audience="different-audience",
+        attesters=gateway.attesters,
+        delegators=gateway.delegators,
+        clock=gateway.clock,
+    )
+    with pytest.raises(Denied, match="unknown-interaction"):
+        foreign.cancel_interaction(challenges["interaction_id"])
+    commit(case)
+
+
+def test_cancel_during_appraisal_is_rechecked_under_write_lock(case, monkeypatch):
+    from openatt import protocol
+
+    gateway, _, challenges, *_ = case
+    original = protocol.appraise
+
+    def after_appraisal(*args):
+        result = original(*args)
+        assert gateway.cancel_interaction(challenges["interaction_id"])
+        return result
+
+    monkeypatch.setattr(protocol, "appraise", after_appraisal)
+    before = state(gateway)
+    with pytest.raises(Denied, match="interaction-cancelled"):
+        commit(case)
+    assert state(gateway) == before
+    assert not gateway.effects()
+
+
+def test_cancel_and_commit_are_serialized(case):
+    gateway, _, challenges, *_ = case
+    barrier = threading.Barrier(2)
+
+    def cancel():
+        barrier.wait(timeout=10)
+        return gateway.cancel_interaction(challenges["interaction_id"])
+
+    def attempt():
+        barrier.wait(timeout=10)
+        try:
+            commit(case)
+            return True
+        except Denied as error:
+            assert str(error) == "interaction-cancelled"
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        cancellation, commitment = pool.submit(cancel), pool.submit(attempt)
+        cancelled, committed = cancellation.result(), commitment.result()
+    assert cancelled != committed
+    assert len(gateway.effects()) == int(committed)
+    expected = int(committed)
+    assert state(gateway) == {
+        "interactions": [(expected,)],
+        "challenges": [(expected,), (expected,)],
+        "grants": [(expected,)],
+    }
+
+
+def test_failed_cancellation_does_not_change_interaction(case):
+    gateway, _, challenges, *_ = case
+    before = state(gateway)
+    with sqlite3.connect(gateway.database) as connection:
+        connection.executescript(
+            "CREATE TRIGGER fail_cancel BEFORE INSERT ON cancelled_interactions "
+            "BEGIN SELECT RAISE(ABORT, 'fail'); END;"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        gateway.cancel_interaction(challenges["interaction_id"])
+    assert state(gateway) == before
+    commit(case)

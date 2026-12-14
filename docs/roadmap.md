@@ -10,6 +10,8 @@
 - Source-hash checks, public synthetic fixtures and research draft papers.
 - Opt-in v2 sight AND tactile conjunction with an exact persisted challenge set,
   distinct signing domain, independent grants and one transactional local receipt.
+- Explicit durable cancellation of an abandoned v2 interaction, serialized
+  against receipt commit without consuming or revoking its separate owner grant.
 
 These are engineering reference implementations. They do not establish novel
 cryptography, physical association, human consent or a general composition result.

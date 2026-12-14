@@ -28,3 +28,10 @@ guarantees remain modality-indexed: conjunction establishes no proximity, scene
 truth, toucher identity, human consent or fresh physical capture. Trusted policy
 migration invalidates outstanding profiles and forbids reuse of earlier versions.
 It does not retract committed history or make an external effect atomic.
+
+A trusted application may explicitly cancel an abandoned v2 interaction before
+commit. Cancellation and receipt insertion are serialized by the same database
+write lock. A cancellation tombstone survives restart and rejects both old
+evidence legs even while their signatures and grant remain current. It does not
+revoke owner permission, invalidate other interactions, detect physical context
+changes, or reverse an already committed receipt.

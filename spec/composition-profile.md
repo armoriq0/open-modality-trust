@@ -53,8 +53,21 @@ never a remote operation or actuator.
 Policy is durable. Constructor settings initialize a new database; restart reads
 its persisted policy. Only trusted administration calls `configure_policy`.
 Changing assumptions requires a new policy version. Previously used versions
-cannot be restored, so migrations cannot resurrect an old interaction. Selective
-reacquisition and arbitrary modality predicates remain unsupported. Voice can use
+cannot be restored, so migrations cannot resurrect an old interaction.
+
+The trusted application can explicitly abandon an outstanding interaction with
+`gateway.cancel_interaction(interaction_id)`. The call returns `True` for a new or
+previous cancellation, `False` if a receipt already committed, and denies unknown
+or foreign-audience IDs. A durable cancellation record is written under the same
+SQLite write lock as commit; a cancellation that wins the race prevents any
+receipt even when it occurs during appraisal. If commit wins, cancellation
+cannot undo the receipt. Cancellation preserves the grant and does not consume
+the challenges or change the policy. A fresh interaction may use a still-current
+grant for the same exact profile, but must obtain both fresh proofs. To withdraw
+permission itself, the owner must separately revoke the grant. Only trusted
+application code may call cancellation; it is not exposed to untrusted agents.
+It does not detect a context change automatically or provide selective
+reacquisition. Arbitrary modality predicates remain unsupported. Voice can use
 a separately trusted `voice-handoff` assertion in the v2 domain, but is outside
 this predicate and supplies no downstream permission.
 
