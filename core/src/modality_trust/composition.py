@@ -311,10 +311,27 @@ class CompositionGateway(Gateway):
         prevents stale invalidation requests from retiring a newer challenge.
         Unchanged evidence must still be independently appraised at commit.
         """
-        identifier(interaction_id)
-        identifier(expected_nonce)
         if type(modality) is not str or modality not in MODALITIES:
             raise ValueError("unsupported modality")
+        return self.refresh_challenges(action, interaction_id, expected_nonces={modality: expected_nonce})
+
+    def refresh_challenges(
+        self, action: Action, interaction_id: str, *, expected_nonces: dict[str, str]
+    ) -> dict:
+        """Atomically replace a nonempty set of affected modality challenges.
+
+        The trusted application supplies all affected slots and their current
+        nonces. A stale nonce in any selected slot rejects the entire update.
+        This is not dependency discovery or proof of physical context.
+        """
+        identifier(interaction_id)
+        if type(expected_nonces) is not dict or not expected_nonces:
+            raise ValueError("a nonempty expected nonce map is required")
+        expected_nonces = dict(expected_nonces)
+        if not set(expected_nonces) <= MODALITIES:
+            raise ValueError("unsupported modality")
+        for nonce in expected_nonces.values():
+            identifier(nonce)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -332,8 +349,7 @@ class CompositionGateway(Gateway):
                 raise Denied("profile-or-action-mismatch")
             current = unpack(row[0])
             challenges = current["challenges"]
-            old = challenges[modality]
-            if old["nonce"] != expected_nonce:
+            if any(challenges[m]["nonce"] != n for m, n in expected_nonces.items()):
                 raise Denied("challenge-replaced")
             now = integer(self.clock())
             for challenge in challenges.values():
@@ -344,18 +360,20 @@ class CompositionGateway(Gateway):
                 ).fetchone()
                 if stored is None or stored[0] != canonical(challenge) or stored[1]:
                     raise Denied("unknown-or-consumed-challenge")
-            nonce = secrets.token_hex(16)
-            while (
-                nonce == interaction_id
-                or connection.execute("SELECT 1 FROM challenges WHERE nonce=?", (nonce,)).fetchone()
-            ):
+            for modality, expected_nonce in sorted(expected_nonces.items()):
+                old = challenges[modality]
                 nonce = secrets.token_hex(16)
-            replacement = dict(old, nonce=nonce, issued_at=now)
-            challenges[modality] = replacement
-            connection.execute("UPDATE challenges SET consumed=1 WHERE nonce=?", (expected_nonce,))
-            connection.execute(
-                "INSERT INTO challenges(nonce, document) VALUES (?, ?)", (nonce, canonical(replacement))
-            )
+                while (
+                    nonce == interaction_id
+                    or connection.execute("SELECT 1 FROM challenges WHERE nonce=?", (nonce,)).fetchone()
+                ):
+                    nonce = secrets.token_hex(16)
+                replacement = dict(old, nonce=nonce, issued_at=now)
+                challenges[modality] = replacement
+                connection.execute("UPDATE challenges SET consumed=1 WHERE nonce=?", (expected_nonce,))
+                connection.execute(
+                    "INSERT INTO challenges(nonce, document) VALUES (?, ?)", (nonce, canonical(replacement))
+                )
             connection.execute(
                 "UPDATE interactions SET document=? WHERE id=?", (canonical(current), interaction_id)
             )
