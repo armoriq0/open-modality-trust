@@ -13,7 +13,12 @@ def run():
         interaction=("task",),
     )
     before = dict.fromkeys(("display", "contact", "station", "task"), 0)
-    counts = {"scenarios": 0, "full_reacquisition": 0, "dependency_planner": 0, "reference": 0}
+    counts = {
+        "scenarios": 0,
+        "full_reacquisition": 0,
+        "dependency_planner": 0,
+        "reference": 0,
+    }
     for bits in product((0, 1), repeat=4):
         after = dict(zip(before, bits, strict=True))
         plan = policy.plan(before, after)
