@@ -190,6 +190,10 @@ class CompositionGateway(Gateway):
                     id TEXT PRIMARY KEY, document BLOB NOT NULL, profile BLOB NOT NULL,
                     consumed INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS cancelled_interactions (id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS composition_context (
+                    audience TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS composition_context_bindings (
+                    interaction_id TEXT PRIMARY KEY, audience TEXT NOT NULL, revision INTEGER NOT NULL);
             """)
             connection.execute(
                 "INSERT OR IGNORE INTO composition_policy VALUES (1, ?)", (canonical(initial),)
@@ -200,6 +204,50 @@ class CompositionGateway(Gateway):
             connection.execute(
                 "INSERT OR IGNORE INTO composition_policy_history VALUES (?)", (current["policy_version"],)
             )
+
+            connection.execute(
+                "INSERT OR IGNORE INTO composition_context VALUES (?, 0)", (self.audience,)
+            )
+
+    def _context_revision(self, connection) -> int:
+        row = connection.execute(
+            "SELECT revision FROM composition_context WHERE audience=?", (self.audience,)
+        ).fetchone()
+        if row is None:
+            raise Denied("context-unavailable")
+        return integer(row[0])
+
+    def context_revision(self) -> int:
+        """Read the current durable, audience-wide logical context revision."""
+        with self._connect() as connection:
+            return self._context_revision(connection)
+
+    def advance_context(self, *, expected_revision: int) -> int:
+        """Trusted application fence for a whole-context change.
+
+        Compare and advance under the receipt write lock. All outstanding
+        compositions for this audience become stale; grants are not revoked.
+        This does not observe or synchronize physical context.
+        """
+        integer(expected_revision)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._context_revision(connection) != expected_revision:
+                raise Denied("context-revision-mismatch")
+            revision = integer(expected_revision + 1)
+            connection.execute(
+                "UPDATE composition_context SET revision=? WHERE audience=?", (revision, self.audience)
+            )
+            connection.commit()
+            return revision
+
+    def _require_current_context(self, connection, interaction_id):
+        row = connection.execute(
+            "SELECT revision FROM composition_context_bindings WHERE interaction_id=? AND audience=?",
+            (interaction_id, self.audience),
+        ).fetchone()
+        if row is None or row[0] != self._context_revision(connection):
+            raise Denied("interaction-context-stale")
 
     def _profile(self, connection, action):
         policy = unpack(
@@ -239,10 +287,16 @@ class CompositionGateway(Gateway):
             )
             connection.commit()
 
-    def challenge_set(self, action: Action, *, ttl=30) -> dict:
+    def challenge_set(self, action: Action, *, ttl=30, expected_context_revision: int | None = None) -> dict:
+        """Issue a set bound to the current context, optionally with a revision CAS."""
         integer(ttl, 1, 120)
+        if expected_context_revision is not None:
+            integer(expected_context_revision)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            revision = self._context_revision(connection)
+            if expected_context_revision is not None and revision != expected_context_revision:
+                raise Denied("context-revision-mismatch")
             profile, now = self._profile(connection, action), integer(self.clock())
             interaction = secrets.token_hex(16)
             challenges = {}
@@ -276,6 +330,10 @@ class CompositionGateway(Gateway):
             connection.execute(
                 "INSERT INTO interactions(id, document, profile) VALUES (?, ?, ?)",
                 (interaction, canonical(result), canonical(profile.document)),
+            )
+            connection.execute(
+                "INSERT INTO composition_context_bindings VALUES (?, ?, ?)",
+                (interaction, self.audience, revision),
             )
             connection.commit()
             return result
@@ -330,6 +388,7 @@ class CompositionGateway(Gateway):
                 raise Denied("interaction-cancelled")
             if row[1] != canonical(self._profile(connection, action).document):
                 raise Denied("profile-or-action-mismatch")
+            self._require_current_context(connection, interaction_id)
             current = unpack(row[0])
             challenges = current["challenges"]
             old = challenges[modality]
@@ -435,6 +494,7 @@ class CompositionGateway(Gateway):
                     "SELECT 1 FROM cancelled_interactions WHERE id=?", (interaction_id,)
                 ).fetchone():
                     raise Denied("interaction-cancelled")
+                self._require_current_context(connection, interaction_id)
                 profile = self._profile(connection, action)
             if encoded_profile != canonical(profile.document):
                 raise Denied("profile-or-action-mismatch")
@@ -490,6 +550,7 @@ class CompositionGateway(Gateway):
                 "SELECT 1 FROM cancelled_interactions WHERE id=?", (interaction_id,)
             ).fetchone():
                 raise Denied("interaction-cancelled")
+            self._require_current_context(connection, interaction_id)
             if not scope["issued_at"] <= now < scope["expires_at"]:
                 raise Denied("expired-at-commit")
             for challenge in expected["challenges"].values():

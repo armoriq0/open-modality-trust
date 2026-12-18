@@ -1,0 +1,167 @@
+"""Durable whole-context fences for the existing v2 composition SDK."""
+
+import concurrent.futures
+import sqlite3
+import threading
+
+import pytest
+from openast.handoff import respond as sight_response
+from openatt import simulate
+from openatt.handoff import respond as tactile_response
+
+from modality_trust import Action, Denied, Signer, digest
+from modality_trust.composition import CompositionGateway, grant
+
+
+@pytest.fixture
+def setup(tmp_path):
+    display, controller, owner = (Signer.generate(name) for name in ("display", "controller", "owner"))
+    action = Action("agent", "record", "order/42", "pickup", {"statement_digest": digest({"ready": True})})
+    config = dict(
+        audience="backend",
+        attesters={
+            "sight": {display.issuer: display.public_key},
+            "tactile": {controller.issuer: controller.public_key},
+        },
+        delegators={owner.issuer: owner.public_key},
+        clock=lambda: 1000,
+    )
+    gateway = CompositionGateway(str(tmp_path / "state.sqlite3"), **config)
+    token = grant(owner, gateway.profile(action), now=1000)
+    gateway.register_grant(token)
+
+    def acquire(challenges):
+        sight, tactile = (challenges["challenges"][m] for m in ("sight", "tactile"))
+        return {
+            "sight": sight_response(display, sight, action, {"ready": True}, now=1000),
+            "tactile": tactile_response(controller, tactile, action, simulate(tactile), now=1000),
+        }
+
+    return gateway, action, token, acquire, config
+
+
+def test_fence_invalidates_old_proofs_and_preserves_grant(setup):
+    gateway, action, token, acquire, config = setup
+    old = gateway.challenge_set(action, expected_context_revision=0)
+    evidence = acquire(old)
+    assert gateway.advance_context(expected_revision=0) == 1
+    restarted = CompositionGateway(gateway.database, **config)
+    assert restarted.context_revision() == 1
+    with pytest.raises(Denied, match="interaction-context-stale"):
+        restarted.commit_composition(evidence, token, action, old["interaction_id"])
+    with pytest.raises(Denied, match="interaction-context-stale"):
+        restarted.refresh_challenge(
+            action, old["interaction_id"], "sight", expected_nonce=old["challenges"]["sight"]["nonce"]
+        )
+    assert not restarted.effects()
+    new = restarted.challenge_set(action, expected_context_revision=1)
+    with pytest.raises(Denied, match="challenge-set-mismatch"):
+        restarted.commit_composition(evidence, token, action, new["interaction_id"])
+    receipt = restarted.commit_composition(acquire(new), token, action, new["interaction_id"])
+    assert receipt["authorization"] == "delegated-permission"
+    assert len(restarted.effects()) == 1
+
+
+def test_fence_during_appraisal_is_rechecked_at_commit(setup, monkeypatch):
+    import openast.protocol
+
+    gateway, action, token, acquire, _ = setup
+    challenges = gateway.challenge_set(action)
+    evidence = acquire(challenges)
+    original = openast.protocol.appraise
+
+    def appraise(*args):
+        result = original(*args)
+        gateway.advance_context(expected_revision=0)
+        return result
+
+    monkeypatch.setattr(openast.protocol, "appraise", appraise)
+    with pytest.raises(Denied, match="interaction-context-stale"):
+        gateway.commit_composition(evidence, token, action, challenges["interaction_id"])
+    assert not gateway.effects()
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT consumed FROM grants").fetchall() == [(0,)]
+        assert connection.execute("SELECT consumed FROM challenges").fetchall() == [(0,), (0,)]
+
+
+def test_stale_issuance_and_advance_do_not_change_state(setup):
+    gateway, action, _, _, _ = setup
+    gateway.advance_context(expected_revision=0)
+    with pytest.raises(Denied, match="context-revision-mismatch"):
+        gateway.challenge_set(action, expected_context_revision=0)
+    with pytest.raises(Denied, match="context-revision-mismatch"):
+        gateway.advance_context(expected_revision=0)
+    assert gateway.context_revision() == 1
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM interactions").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM challenges").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("revision", [True, -1, 1.0, "0", 2**53])
+def test_invalid_revisions_rejected(setup, revision):
+    gateway, action, _, _, _ = setup
+    with pytest.raises(ValueError):
+        gateway.advance_context(expected_revision=revision)
+    with pytest.raises(ValueError):
+        gateway.challenge_set(action, expected_context_revision=revision)
+    assert gateway.context_revision() == 0
+
+
+def test_concurrent_advances_use_compare_and_swap(setup):
+    gateway, _, _, _, _ = setup
+    barrier = threading.Barrier(2)
+
+    def advance(_):
+        barrier.wait(timeout=10)
+        try:
+            return gateway.advance_context(expected_revision=0)
+        except Denied:
+            return 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(advance, range(2))) == [0, 1]
+    assert gateway.context_revision() == 1
+
+
+def test_commit_winner_is_not_reversed_by_fence(setup):
+    gateway, action, token, acquire, _ = setup
+    challenges = gateway.challenge_set(action)
+    receipt = gateway.commit_composition(acquire(challenges), token, action, challenges["interaction_id"])
+    gateway.advance_context(expected_revision=0)
+    assert gateway.effects() == [receipt]
+
+
+def test_audience_isolation(setup):
+    gateway, action, token, acquire, config = setup
+    challenges = gateway.challenge_set(action)
+    other = CompositionGateway(gateway.database, **dict(config, audience="other"))
+    other.advance_context(expected_revision=0)
+    assert gateway.context_revision() == 0
+    gateway.commit_composition(acquire(challenges), token, action, challenges["interaction_id"])
+
+
+def test_preupgrade_interaction_without_binding_fails_closed(setup):
+    gateway, action, token, acquire, config = setup
+    challenges = gateway.challenge_set(action)
+    evidence = acquire(challenges)
+    # Simulate a persisted interaction issued by the pre-fence implementation.
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("DELETE FROM composition_context_bindings")
+    restarted = CompositionGateway(gateway.database, **config)
+    with pytest.raises(Denied, match="interaction-context-stale"):
+        restarted.commit_composition(evidence, token, action, challenges["interaction_id"])
+    assert not restarted.effects()
+
+
+def test_issue_binding_failure_rolls_back_whole_set(setup):
+    gateway, action, _, _, _ = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_binding BEFORE INSERT ON composition_context_bindings "
+            "BEGIN SELECT RAISE(ABORT, 'fail'); END;"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        gateway.challenge_set(action)
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM interactions").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM challenges").fetchone() == (0,)
