@@ -205,9 +205,7 @@ class CompositionGateway(Gateway):
                 "INSERT OR IGNORE INTO composition_policy_history VALUES (?)", (current["policy_version"],)
             )
 
-            connection.execute(
-                "INSERT OR IGNORE INTO composition_context VALUES (?, 0)", (self.audience,)
-            )
+            connection.execute("INSERT OR IGNORE INTO composition_context VALUES (?, 0)", (self.audience,))
 
     def _context_revision(self, connection) -> int:
         row = connection.execute(
