@@ -44,7 +44,7 @@ physical freshness, provide cross-process atomicity with external reality, or
 revoke owner permission. A context change that is never reported cannot be
 detected. A caller must coordinate logical context updates with the trusted
 advance operation; a revision read alone does not freeze external state.
-Selective revision tracking is a separate research step.
+The next section adds a bounded selective revision primitive.
 
 Run from the umbrella root after `make install`:
 
@@ -52,3 +52,57 @@ Run from the umbrella root after `make install`:
 python -m pytest -q core/tests/test_context_fence.py
 make check
 ```
+
+## Selective logical slot fences
+
+For context updates affecting a known subset of the two modality slots, the
+trusted application can advance just those slot revisions. This is the
+transactional enforcement primitive for a future named-dependency planner,
+not automatic dependency discovery. Slot revisions are audience-wide and
+monotonic; whole-context advances still invalidate every outstanding set.
+
+```python
+snapshot = gateway.context_snapshot()
+old = gateway.challenge_set(
+    action,
+    expected_context_revision=snapshot["revision"],
+    expected_slot_revisions=snapshot["slots"],
+)
+# The application learns that the display context alone changed.
+slots = gateway.advance_slot_context(
+    expected_context_revision=snapshot["revision"],
+    expected_revisions={"sight": snapshot["slots"]["sight"]},
+)
+new = gateway.refresh_challenge(
+    action, old["interaction_id"], "sight",
+    expected_nonce=old["challenges"]["sight"]["nonce"],
+    expected_slot_revision=slots["sight"],
+)
+# Acquire the replacement sight proof; retain and independently verify the
+# original tactile proof and independent current owner grant at commit.
+```
+
+Issuance stores both slot revisions with the interaction under the write lock.
+An advance atomically compares the whole-context revision and all affected
+slot revisions before incrementing them. If a shared dependency changes, advance
+both slots in the same call. The verifier rejects any outstanding set with
+a stale slot binding, including when the advance wins during appraisal.
+Refreshing a slot retires its old nonce and updates only that binding in the
+same transaction. When both slots are stale, refreshing one cannot enable a
+receipt until the other has also been refreshed. Both proofs must still pass
+all existing checks and the deadline cannot be extended. Neither operation
+changes grants, profile, wire format or historical receipts.
+
+A stale snapshot may optionally be rejected at issuance with
+`expected_slot_revisions` and at refresh with `expected_slot_revision`.
+The trusted application must report all affected slots atomically; if unsure,
+advance the whole context. A complete named-dependency registry and its
+integration with the advisory planner are not implemented here.
+The pending atomic batch refresh integration must update every selected slot
+binding within its existing refresh transaction, retaining the whole-context
+fence and the existing nonce checks.
+
+On upgrade from the whole-context-only implementation, interactions missing
+slot bindings fail closed at commit and refresh; reacquire a new set. Mixed
+versions, database rollback, omitted context changes and external effects
+remain outside the guarantee.

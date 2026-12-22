@@ -165,3 +165,167 @@ def test_issue_binding_failure_rolls_back_whole_set(setup):
     with sqlite3.connect(gateway.database) as connection:
         assert connection.execute("SELECT count(*) FROM interactions").fetchone() == (0,)
         assert connection.execute("SELECT count(*) FROM challenges").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("slot,retained", [("sight", "tactile"), ("tactile", "sight")])
+def test_slot_fence_requires_only_affected_proof(setup, slot, retained):
+    gateway, action, token, acquire, config = setup
+    snapshot = gateway.context_snapshot()
+    old = gateway.challenge_set(
+        action, expected_context_revision=snapshot["revision"], expected_slot_revisions=snapshot["slots"]
+    )
+    evidence = acquire(old)
+    assert gateway.advance_slot_context(
+        expected_context_revision=0, expected_revisions={slot: 0}
+    ) == {slot: 1, retained: 0}
+    restarted = CompositionGateway(gateway.database, **config)
+    assert restarted.context_snapshot() == {"revision": 0, "slots": {slot: 1, retained: 0}}
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        restarted.commit_composition(evidence, token, action, old["interaction_id"])
+    updated = restarted.refresh_challenge(
+        action,
+        old["interaction_id"],
+        slot,
+        expected_nonce=old["challenges"][slot]["nonce"],
+        expected_slot_revision=1,
+    )
+    assert updated["challenges"][retained] == old["challenges"][retained]
+    assert updated["challenges"][slot]["expires_at"] == old["challenges"][slot]["expires_at"]
+    with pytest.raises(Denied, match="challenge-set-mismatch"):
+        restarted.commit_composition(evidence, token, action, old["interaction_id"])
+    evidence[slot] = acquire(updated)[slot]
+    receipt = restarted.commit_composition(evidence, token, action, old["interaction_id"])
+    assert receipt["authorization"] == "delegated-permission"
+    assert len(restarted.effects()) == 1
+
+
+def test_shared_change_blocks_commit_between_slot_refreshes(setup):
+    gateway, action, token, acquire, _ = setup
+    old = gateway.challenge_set(action)
+    evidence = acquire(old)
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0, "tactile": 0})
+    current = old
+    for slot in ("sight", "tactile"):
+        current = gateway.refresh_challenge(
+            action, old["interaction_id"], slot, expected_nonce=current["challenges"][slot]["nonce"]
+        )
+        evidence[slot] = acquire(current)[slot]
+        if slot == "sight":
+            with pytest.raises(Denied, match="interaction-slot-context-stale"):
+                gateway.commit_composition(evidence, token, action, old["interaction_id"])
+            assert not gateway.effects()
+    gateway.commit_composition(evidence, token, action, old["interaction_id"])
+    assert len(gateway.effects()) == 1
+
+
+def test_slot_change_during_appraisal_is_rechecked_at_commit(setup, monkeypatch):
+    import openast.protocol
+
+    gateway, action, token, acquire, _ = setup
+    challenges = gateway.challenge_set(action)
+    evidence = acquire(challenges)
+    original = openast.protocol.appraise
+
+    def appraise(*args):
+        result = original(*args)
+        gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+        return result
+
+    monkeypatch.setattr(openast.protocol, "appraise", appraise)
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        gateway.commit_composition(evidence, token, action, challenges["interaction_id"])
+    assert not gateway.effects()
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT consumed FROM grants").fetchall() == [(0,)]
+        assert connection.execute("SELECT consumed FROM challenges").fetchall() == [(0,), (0,)]
+
+
+def test_slot_cas_is_atomic_and_stale_issuance_and_refresh_are_denied(setup):
+    gateway, action, _, _, _ = setup
+    old = gateway.challenge_set(action)
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+    with pytest.raises(Denied, match="slot-context-revision-mismatch"):
+        gateway.advance_slot_context(
+            expected_context_revision=0, expected_revisions={"sight": 0, "tactile": 0}
+        )
+    assert gateway.context_snapshot()["slots"] == {"sight": 1, "tactile": 0}
+    with pytest.raises(Denied, match="slot-context-revision-mismatch"):
+        gateway.challenge_set(action, expected_slot_revisions={"sight": 0, "tactile": 0})
+    with pytest.raises(Denied, match="slot-context-revision-mismatch"):
+        gateway.refresh_challenge(
+            action,
+            old["interaction_id"],
+            "sight",
+            expected_nonce=old["challenges"]["sight"]["nonce"],
+            expected_slot_revision=0,
+        )
+    gateway.advance_context(expected_revision=0)
+    with pytest.raises(Denied, match="context-revision-mismatch"):
+        gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"tactile": 0})
+    with pytest.raises(Denied, match="interaction-context-stale"):
+        gateway.refresh_challenge(
+            action, old["interaction_id"], "sight", expected_nonce=old["challenges"]["sight"]["nonce"]
+        )
+
+
+@pytest.mark.parametrize("expected", [{}, {"voice": 0}, {"sight": True}, {"sight": -1}, {"sight": 2**53}])
+def test_invalid_slot_updates_do_not_change_revisions(setup, expected):
+    gateway, _, _, _, _ = setup
+    with pytest.raises(ValueError):
+        gateway.advance_slot_context(expected_context_revision=0, expected_revisions=expected)
+    assert gateway.context_snapshot() == {"revision": 0, "slots": {"sight": 0, "tactile": 0}}
+
+
+def test_preupgrade_slot_binding_cannot_be_recreated_by_refresh(setup):
+    gateway, action, token, acquire, config = setup
+    challenges = gateway.challenge_set(action)
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("DELETE FROM composition_slot_bindings")
+    restarted = CompositionGateway(gateway.database, **config)
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        restarted.commit_composition(acquire(challenges), token, action, challenges["interaction_id"])
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        restarted.refresh_challenge(
+            action,
+            challenges["interaction_id"],
+            "sight",
+            expected_nonce=challenges["challenges"]["sight"]["nonce"],
+        )
+    assert not restarted.effects()
+
+
+def test_slot_refresh_binding_failure_rolls_back_challenge_replacement(setup):
+    gateway, action, token, acquire, _ = setup
+    old = gateway.challenge_set(action)
+    evidence = acquire(old)
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_slot_binding BEFORE UPDATE ON composition_slot_bindings "
+            "BEGIN SELECT RAISE(ABORT, 'fail'); END;"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        gateway.refresh_challenge(
+            action, old["interaction_id"], "sight", expected_nonce=old["challenges"]["sight"]["nonce"]
+        )
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT consumed FROM challenges").fetchall() == [(0,), (0,)]
+        connection.execute("DROP TRIGGER fail_slot_binding")
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        gateway.commit_composition(evidence, token, action, old["interaction_id"])
+    updated = gateway.refresh_challenge(
+        action, old["interaction_id"], "sight", expected_nonce=old["challenges"]["sight"]["nonce"]
+    )
+    evidence["sight"] = acquire(updated)["sight"]
+    gateway.commit_composition(evidence, token, action, old["interaction_id"])
+
+
+def test_slot_changes_are_audience_local_and_do_not_reverse_receipts(setup):
+    gateway, action, token, acquire, config = setup
+    old = gateway.challenge_set(action)
+    other = CompositionGateway(gateway.database, **dict(config, audience="other"))
+    other.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+    assert gateway.context_snapshot()["slots"] == {"sight": 0, "tactile": 0}
+    receipt = gateway.commit_composition(acquire(old), token, action, old["interaction_id"])
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+    assert gateway.effects() == [receipt]

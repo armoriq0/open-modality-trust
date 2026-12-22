@@ -93,3 +93,9 @@ this predicate and supplies no downstream permission.
 
 See [conformance](../conformance/README.md) for the executable matrix and
 [the RFC](../docs/rfc-context-bound-handoff.md) for the original proposal.
+
+The opt-in logical whole-context and selective slot revision fences are
+specified in [context fencing](../docs/context-fence.md). They are verifier
+state, not signed claims or new permission. A stale slot must be refreshed
+before either proof can authorize the conjunction, and a whole-context advance
+requires a new interaction.

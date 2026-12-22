@@ -34,6 +34,17 @@ REQUIRED = {
 }
 
 
+def _slot_snapshot(revisions, *, complete=True):
+    if type(revisions) is not dict or not revisions:
+        raise ValueError("a nonempty slot revision map is required")
+    result = dict(revisions)
+    if not set(result) <= MODALITIES or (complete and set(result) != MODALITIES):
+        raise ValueError("invalid slot revision map")
+    for revision in result.values():
+        integer(revision)
+    return result
+
+
 def _hash(value):
     identifier(value)
     if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
@@ -194,6 +205,10 @@ class CompositionGateway(Gateway):
                     audience TEXT PRIMARY KEY, revision INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS composition_context_bindings (
                     interaction_id TEXT PRIMARY KEY, audience TEXT NOT NULL, revision INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS composition_slot_context (
+                    audience TEXT PRIMARY KEY, document BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS composition_slot_bindings (
+                    interaction_id TEXT PRIMARY KEY, audience TEXT NOT NULL, document BLOB NOT NULL);
             """)
             connection.execute(
                 "INSERT OR IGNORE INTO composition_policy VALUES (1, ?)", (canonical(initial),)
@@ -206,6 +221,10 @@ class CompositionGateway(Gateway):
             )
 
             connection.execute("INSERT OR IGNORE INTO composition_context VALUES (?, 0)", (self.audience,))
+            connection.execute(
+                "INSERT OR IGNORE INTO composition_slot_context VALUES (?, ?)",
+                (self.audience, canonical(dict.fromkeys(MODALITIES, 0))),
+            )
 
     def _context_revision(self, connection) -> int:
         row = connection.execute(
@@ -247,6 +266,61 @@ class CompositionGateway(Gateway):
         if row is None or row[0] != self._context_revision(connection):
             raise Denied("interaction-context-stale")
 
+    def _slot_revisions(self, connection):
+        row = connection.execute(
+            "SELECT document FROM composition_slot_context WHERE audience=?", (self.audience,)
+        ).fetchone()
+        if row is None:
+            raise Denied("slot-context-unavailable")
+        return _slot_snapshot(unpack(row[0]))
+
+    def _bound_slots(self, connection, interaction_id):
+        row = connection.execute(
+            "SELECT document FROM composition_slot_bindings WHERE interaction_id=? AND audience=?",
+            (interaction_id, self.audience),
+        ).fetchone()
+        if row is None:
+            raise Denied("interaction-slot-context-stale")
+        return _slot_snapshot(unpack(row[0]))
+
+    def _require_current_slots(self, connection, interaction_id):
+        if self._bound_slots(connection, interaction_id) != self._slot_revisions(connection):
+            raise Denied("interaction-slot-context-stale")
+
+    def context_snapshot(self) -> dict:
+        """Read whole-context and slot revisions in one SQLite read snapshot."""
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            return {
+                "revision": self._context_revision(connection),
+                "slots": self._slot_revisions(connection),
+            }
+
+    def advance_slot_context(self, *, expected_context_revision: int, expected_revisions: dict[str, int]):
+        """Atomically advance the affected slots, without changing owner permission.
+
+        Only trusted application code can identify the affected slots. An update
+        to both slots is all-or-nothing. The whole-context revision must also
+        match, so an update based on an abandoned context is not applied.
+        """
+        integer(expected_context_revision)
+        expected = _slot_snapshot(expected_revisions, complete=False)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._context_revision(connection) != expected_context_revision:
+                raise Denied("context-revision-mismatch")
+            current = self._slot_revisions(connection)
+            if any(current[slot] != revision for slot, revision in expected.items()):
+                raise Denied("slot-context-revision-mismatch")
+            for slot in expected:
+                current[slot] = integer(current[slot] + 1)
+            connection.execute(
+                "UPDATE composition_slot_context SET document=? WHERE audience=?",
+                (canonical(current), self.audience),
+            )
+            connection.commit()
+            return current
+
     def _profile(self, connection, action):
         policy = unpack(
             connection.execute("SELECT document FROM composition_policy WHERE singleton=1").fetchone()[0]
@@ -285,16 +359,28 @@ class CompositionGateway(Gateway):
             )
             connection.commit()
 
-    def challenge_set(self, action: Action, *, ttl=30, expected_context_revision: int | None = None) -> dict:
-        """Issue a set bound to the current context, optionally with a revision CAS."""
+    def challenge_set(
+        self,
+        action: Action,
+        *,
+        ttl=30,
+        expected_context_revision: int | None = None,
+        expected_slot_revisions: dict[str, int] | None = None,
+    ) -> dict:
+        """Issue a set bound to the current whole-context and slot revisions."""
         integer(ttl, 1, 120)
         if expected_context_revision is not None:
             integer(expected_context_revision)
+        if expected_slot_revisions is not None:
+            expected_slot_revisions = _slot_snapshot(expected_slot_revisions)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             revision = self._context_revision(connection)
+            slots = self._slot_revisions(connection)
             if expected_context_revision is not None and revision != expected_context_revision:
                 raise Denied("context-revision-mismatch")
+            if expected_slot_revisions is not None and slots != expected_slot_revisions:
+                raise Denied("slot-context-revision-mismatch")
             profile, now = self._profile(connection, action), integer(self.clock())
             interaction = secrets.token_hex(16)
             challenges = {}
@@ -333,6 +419,10 @@ class CompositionGateway(Gateway):
                 "INSERT INTO composition_context_bindings VALUES (?, ?, ?)",
                 (interaction, self.audience, revision),
             )
+            connection.execute(
+                "INSERT INTO composition_slot_bindings VALUES (?, ?, ?)",
+                (interaction, self.audience, canonical(slots)),
+            )
             connection.commit()
             return result
 
@@ -359,7 +449,13 @@ class CompositionGateway(Gateway):
             return True
 
     def refresh_challenge(
-        self, action: Action, interaction_id: str, modality: str, *, expected_nonce: str
+        self,
+        action: Action,
+        interaction_id: str,
+        modality: str,
+        *,
+        expected_nonce: str,
+        expected_slot_revision: int | None = None,
     ) -> dict:
         """Retire one challenge without changing the action, profile or deadline.
 
@@ -371,6 +467,8 @@ class CompositionGateway(Gateway):
         identifier(expected_nonce)
         if type(modality) is not str or modality not in MODALITIES:
             raise ValueError("unsupported modality")
+        if expected_slot_revision is not None:
+            integer(expected_slot_revision)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -387,6 +485,10 @@ class CompositionGateway(Gateway):
             if row[1] != canonical(self._profile(connection, action).document):
                 raise Denied("profile-or-action-mismatch")
             self._require_current_context(connection, interaction_id)
+            bound = self._bound_slots(connection, interaction_id)
+            slots = self._slot_revisions(connection)
+            if expected_slot_revision is not None and slots[modality] != expected_slot_revision:
+                raise Denied("slot-context-revision-mismatch")
             current = unpack(row[0])
             challenges = current["challenges"]
             old = challenges[modality]
@@ -415,6 +517,11 @@ class CompositionGateway(Gateway):
             )
             connection.execute(
                 "UPDATE interactions SET document=? WHERE id=?", (canonical(current), interaction_id)
+            )
+            bound[modality] = slots[modality]
+            connection.execute(
+                "UPDATE composition_slot_bindings SET document=? WHERE interaction_id=? AND audience=?",
+                (canonical(bound), interaction_id, self.audience),
             )
             connection.commit()
             return current
@@ -493,6 +600,7 @@ class CompositionGateway(Gateway):
                 ).fetchone():
                     raise Denied("interaction-cancelled")
                 self._require_current_context(connection, interaction_id)
+                self._require_current_slots(connection, interaction_id)
                 profile = self._profile(connection, action)
             if encoded_profile != canonical(profile.document):
                 raise Denied("profile-or-action-mismatch")
@@ -549,6 +657,7 @@ class CompositionGateway(Gateway):
             ).fetchone():
                 raise Denied("interaction-cancelled")
             self._require_current_context(connection, interaction_id)
+            self._require_current_slots(connection, interaction_id)
             if not scope["issued_at"] <= now < scope["expires_at"]:
                 raise Denied("expired-at-commit")
             for challenge in expected["challenges"].values():
