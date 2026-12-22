@@ -175,9 +175,10 @@ def test_slot_fence_requires_only_affected_proof(setup, slot, retained):
         action, expected_context_revision=snapshot["revision"], expected_slot_revisions=snapshot["slots"]
     )
     evidence = acquire(old)
-    assert gateway.advance_slot_context(
-        expected_context_revision=0, expected_revisions={slot: 0}
-    ) == {slot: 1, retained: 0}
+    assert gateway.advance_slot_context(expected_context_revision=0, expected_revisions={slot: 0}) == {
+        slot: 1,
+        retained: 0,
+    }
     restarted = CompositionGateway(gateway.database, **config)
     assert restarted.context_snapshot() == {"revision": 0, "slots": {slot: 1, retained: 0}}
     with pytest.raises(Denied, match="interaction-slot-context-stale"):
