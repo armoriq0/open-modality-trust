@@ -9,7 +9,7 @@ local signing profile. See [the implemented v1 profile](local-profile.md) and
 - `action-contract.schema.json`: the conditions required before a specific action.
 - `adapter-contract.md`: adapter responsibilities and limits.
 
-The draft schemas use the current organization's raw-file URLs as their `$id`s.
+The draft schemas use the current repository owner's raw-file URLs as their `$id`s.
 Consumers that register draft schemas by URI should use the new identifiers;
 the record shapes and schema version are unchanged.
 

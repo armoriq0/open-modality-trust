@@ -18,7 +18,7 @@ make demo
 make demo-composition
 ```
 
-For an existing clone from before the organization transfer, update its origin
+For an existing clone from before the repository ownership transfer, update its origin
 (if `origin` is the upstream remote), synchronize the submodule URLs after
 pulling the updated `.gitmodules`, and initialize exact pinned checkouts:
 
