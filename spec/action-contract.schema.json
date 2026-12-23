@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ketanbj/open-modality-trust/spec/action-contract.schema.json",
+  "$id": "https://raw.githubusercontent.com/armoriq0/open-modality-trust/main/spec/action-contract.schema.json",
   "title": "Draft action requirements; not an authorization grant",
   "type": "object",
   "additionalProperties": false,

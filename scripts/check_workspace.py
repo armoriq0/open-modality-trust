@@ -17,7 +17,7 @@ def check(root, require_checkouts=False):
     modules = configparser.ConfigParser(interpolation=None)
     modules.read(root / ".gitmodules")
     expected = {
-        f"modalities/{name}": f"https://github.com/ketanbj/{name}.git"
+        f"modalities/{name}": f"https://github.com/armoriq0/{name}.git"
         for name in ("openavt", "openast", "openatt")
     }
     actual = {
@@ -75,6 +75,12 @@ def check(root, require_checkouts=False):
         schema = json.loads((root / "spec" / f"{name}.schema.json").read_text())
         if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
             raise ValueError(f"Unexpected schema dialect for {name}")
+        expected_id = (
+            "https://raw.githubusercontent.com/armoriq0/open-modality-trust/"
+            f"main/spec/{name}.schema.json"
+        )
+        if schema.get("$id") != expected_id:
+            raise ValueError(f"Unexpected schema ID for {name}")
     print(
         "Workspace metadata checked; this is not cryptographic or protocol validation."
     )
