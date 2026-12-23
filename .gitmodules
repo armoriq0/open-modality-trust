@@ -1,12 +1,12 @@
 [submodule "openavt"]
 	path = modalities/openavt
-	url = https://github.com/ketanbj/openavt.git
+	url = https://github.com/armoriq0/openavt.git
 	branch = main
 [submodule "openast"]
 	path = modalities/openast
-	url = https://github.com/ketanbj/openast.git
+	url = https://github.com/armoriq0/openast.git
 	branch = main
 [submodule "openatt"]
 	path = modalities/openatt
-	url = https://github.com/ketanbj/openatt.git
+	url = https://github.com/armoriq0/openatt.git
 	branch = main

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ketanbj/open-modality-trust/spec/evidence.schema.json",
+  "$id": "https://raw.githubusercontent.com/armoriq0/open-modality-trust/main/spec/evidence.schema.json",
   "title": "Draft evidence record; assertions are not verified claims",
   "description": "Shape validation does not authenticate an issuer or establish a guarantee.",
   "type": "object",
