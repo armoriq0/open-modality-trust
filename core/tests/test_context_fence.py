@@ -338,7 +338,9 @@ def test_reacquisition_plan_matches_persisted_fences(setup, affected):
     old = gateway.challenge_set(action)
     evidence = acquire(old)
     if affected:
-        gateway.advance_slot_context(expected_context_revision=0, expected_revisions=dict.fromkeys(affected, 0))
+        gateway.advance_slot_context(
+            expected_context_revision=0, expected_revisions=dict.fromkeys(affected, 0)
+        )
     restarted = CompositionGateway(gateway.database, **config)
     plan = restarted.reacquisition_plan(action, old["interaction_id"])
     assert plan == {
