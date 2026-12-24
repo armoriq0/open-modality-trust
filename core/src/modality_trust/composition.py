@@ -296,6 +296,56 @@ class CompositionGateway(Gateway):
                 "slots": self._slot_revisions(connection),
             }
 
+    def reacquisition_plan(self, action: Action, interaction_id: str) -> dict:
+        """Read which slot fences require refresh, without authorizing a receipt.
+
+        The returned nonce and slot revision are compare-and-swap inputs for
+        refresh_challenge. They may become stale immediately after this read.
+        A slot absent from the plan is not necessarily valid evidence.
+        """
+        identifier(interaction_id)
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT document, profile, consumed FROM interactions WHERE id=?", (interaction_id,)
+            ).fetchone()
+            if row is None or unpack(row[1])["audience"] != self.audience:
+                raise Denied("unknown-interaction")
+            if row[2]:
+                raise Denied("unknown-or-consumed-interaction")
+            if connection.execute(
+                "SELECT 1 FROM cancelled_interactions WHERE id=?", (interaction_id,)
+            ).fetchone():
+                raise Denied("interaction-cancelled")
+            if row[1] != canonical(self._profile(connection, action).document):
+                raise Denied("profile-or-action-mismatch")
+            self._require_current_context(connection, interaction_id)
+            bound = self._bound_slots(connection, interaction_id)
+            slots = self._slot_revisions(connection)
+            challenges = unpack(row[0])["challenges"]
+            now = integer(self.clock())
+            for challenge in challenges.values():
+                if not challenge["issued_at"] <= now < challenge["expires_at"]:
+                    raise Denied("expired-at-refresh")
+                stored = connection.execute(
+                    "SELECT document, consumed FROM challenges WHERE nonce=?", (challenge["nonce"],)
+                ).fetchone()
+                if stored is None or stored[0] != canonical(challenge) or stored[1]:
+                    raise Denied("unknown-or-consumed-challenge")
+            return {
+                "interaction_id": interaction_id,
+                "context_revision": self._context_revision(connection),
+                "expires_at": min(challenge["expires_at"] for challenge in challenges.values()),
+                "refresh": {
+                    slot: {
+                        "expected_nonce": challenges[slot]["nonce"],
+                        "expected_slot_revision": slots[slot],
+                    }
+                    for slot in sorted(MODALITIES)
+                    if bound[slot] != slots[slot]
+                },
+            }
+
     def advance_slot_context(self, *, expected_context_revision: int, expected_revisions: dict[str, int]):
         """Atomically advance the affected slots, without changing owner permission.
 

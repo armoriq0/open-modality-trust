@@ -106,3 +106,31 @@ On upgrade from the whole-context-only implementation, interactions missing
 slot bindings fail closed at commit and refresh; reacquire a new set. Mixed
 versions, database rollback, omitted context changes and external effects
 remain outside the guarantee.
+
+## Inspect the outstanding slot refresh plan
+
+A trusted SDK caller can read the exact persisted interaction and current
+logical slot revisions in one SQLite read snapshot:
+
+```python
+plan = gateway.reacquisition_plan(action, old["interaction_id"])
+for slot, inputs in plan["refresh"].items():
+    current = gateway.refresh_challenge(action, old["interaction_id"], slot, **inputs)
+    # Acquire the replacement proof for current["challenges"][slot].
+```
+
+The plan identifies only stale logical slot bindings and returns the nonce
+and slot revision needed for the existing compare-and-swap refresh API.
+It does not rotate challenges, extend the deadline, inspect evidence or check
+the owner grant. An empty plan means no reported slot change requires refresh,
+not that any proof or permission is currently valid. Cancelled, consumed,
+expired, foreign-audience, whole-context-stale and policy-mismatched sets are
+denied; a new interaction may be necessary. A plan is not a lease: a concurrent
+advance or refresh can invalidate its inputs. Obtain a new plan on a stale
+compare-and-swap result; if both slots need refresh, the individual updates
+are not a batch transaction. The final commit still checks every proof,
+revision, revocation, grant and deadline under the existing write lock.
+
+This is the persisted-state counterpart to the advisory named-dependency
+planner; it does not infer dependencies, observe physical changes or provide
+external-effect atomicity.

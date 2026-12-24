@@ -10,7 +10,7 @@ from openatt import simulate
 from openatt.handoff import respond as tactile_response
 
 from modality_trust import Action, Denied, Signer, digest
-from modality_trust.composition import CompositionGateway, grant
+from modality_trust.composition import CompositionGateway, grant, verify
 
 
 @pytest.fixture
@@ -330,3 +330,101 @@ def test_slot_changes_are_audience_local_and_do_not_reverse_receipts(setup):
     receipt = gateway.commit_composition(acquire(old), token, action, old["interaction_id"])
     gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
     assert gateway.effects() == [receipt]
+
+@pytest.mark.parametrize("affected", [(), ("sight",), ("tactile",), ("sight", "tactile")])
+def test_reacquisition_plan_matches_persisted_fences(setup, affected):
+    gateway, action, token, acquire, config = setup
+    old = gateway.challenge_set(action)
+    evidence = acquire(old)
+    if affected:
+        gateway.advance_slot_context(
+            expected_context_revision=0, expected_revisions=dict.fromkeys(affected, 0)
+        )
+    restarted = CompositionGateway(gateway.database, **config)
+    plan = restarted.reacquisition_plan(action, old["interaction_id"])
+    assert plan == {
+        "interaction_id": old["interaction_id"],
+        "context_revision": 0,
+        "expires_at": 1030,
+        "refresh": {
+            slot: {"expected_nonce": old["challenges"][slot]["nonce"], "expected_slot_revision": 1}
+            for slot in affected
+        },
+    }
+    assert restarted.reacquisition_plan(action, old["interaction_id"]) == plan
+    assert not restarted.effects()
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT consumed FROM grants").fetchall() == [(0,)]
+        assert connection.execute("SELECT consumed FROM challenges").fetchall() == [(0,), (0,)]
+    for slot, inputs in plan["refresh"].items():
+        current = restarted.refresh_challenge(action, old["interaction_id"], slot, **inputs)
+        evidence[slot] = acquire(current)[slot]
+    assert restarted.reacquisition_plan(action, old["interaction_id"])["refresh"] == {}
+    restarted.commit_composition(evidence, token, action, old["interaction_id"])
+    assert len(restarted.effects()) == 1
+    with pytest.raises(Denied, match="unknown-or-consumed-interaction"):
+        restarted.reacquisition_plan(action, old["interaction_id"])
+
+
+def test_reacquisition_plan_is_not_a_lease(setup):
+    gateway, action, _, _, _ = setup
+    old = gateway.challenge_set(action)
+    interaction = old["interaction_id"]
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
+    plan = gateway.reacquisition_plan(action, interaction)["refresh"]["sight"]
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 1})
+    with pytest.raises(Denied, match="slot-context-revision-mismatch"):
+        gateway.refresh_challenge(action, interaction, "sight", **plan)
+    fresh_plan = gateway.reacquisition_plan(action, interaction)["refresh"]["sight"]
+    gateway.refresh_challenge(action, interaction, "sight", **fresh_plan)
+    with pytest.raises(Denied, match="challenge-replaced"):
+        gateway.refresh_challenge(action, interaction, "sight", **fresh_plan)
+
+
+@pytest.mark.parametrize(
+    ("condition", "reason"),
+    [
+        ("cancelled", "interaction-cancelled"),
+        ("whole-context", "interaction-context-stale"),
+        ("expired", "expired-at-refresh"),
+        ("policy", "profile-or-action-mismatch"),
+        ("missing-binding", "interaction-slot-context-stale"),
+        ("foreign-audience", "unknown-interaction"),
+        ("consumed-challenge", "unknown-or-consumed-challenge"),
+    ],
+)
+def test_reacquisition_plan_denies_inactive_or_invalid_set(setup, condition, reason):
+    gateway, action, _, _, config = setup
+    old = gateway.challenge_set(action)
+    interaction = old["interaction_id"]
+    if condition == "cancelled":
+        gateway.cancel_interaction(interaction)
+    elif condition == "whole-context":
+        gateway.advance_context(expected_revision=0)
+    elif condition == "expired":
+        gateway.clock = lambda: 1030
+    elif condition == "policy":
+        gateway.configure_policy(policy_version="next")
+    elif condition == "missing-binding":
+        with sqlite3.connect(gateway.database) as connection:
+            connection.execute("DELETE FROM composition_slot_bindings")
+    elif condition == "foreign-audience":
+        gateway = CompositionGateway(gateway.database, **dict(config, audience="other"))
+    elif condition == "consumed-challenge":
+        with sqlite3.connect(gateway.database) as connection:
+            connection.execute("UPDATE challenges SET consumed=1")
+    with pytest.raises(Denied, match=reason):
+        gateway.reacquisition_plan(action, interaction)
+    assert not gateway.effects()
+
+
+def test_empty_plan_does_not_authorize_revoked_grant(setup):
+    gateway, action, token, acquire, _ = setup
+    old = gateway.challenge_set(action)
+    evidence = acquire(old)
+    grant_body = verify(token, gateway.delegators, "composition-grant")["body"]
+    gateway.revoke_grant(grant_body["id"])
+    assert gateway.reacquisition_plan(action, old["interaction_id"])["refresh"] == {}
+    with pytest.raises(Denied):
+        gateway.commit_composition(evidence, token, action, old["interaction_id"])
+    assert not gateway.effects()
