@@ -682,3 +682,36 @@ def test_concurrent_refresh_and_commit_are_serialized(case):
     assert refreshed != committed
     assert len(gateway.effects()) == int(committed)
     assert state(gateway)["grants"] == [(int(committed),)]
+
+
+@pytest.mark.parametrize("changed,slot", [("display", "sight"), ("contact", "tactile")])
+def test_dependency_plan_drives_single_refresh(case, changed, slot):
+    from modality_trust.dependencies import DependencyPolicy
+
+    gateway, action, challenge_set, token, evidence, _, display, controller, _ = case
+    policy = DependencyPolicy(sight=("display",), tactile=("contact",), interaction=("task",))
+    previous = dict.fromkeys(policy.keys, 1)
+    plan = policy.plan(previous, dict(previous, **{changed: 2}))
+    assert not plan.cancel and plan.refresh == (slot,)
+    interaction = challenge_set["interaction_id"]
+    updated = gateway.refresh_challenge(
+        action, interaction, slot, expected_nonce=challenge_set["challenges"][slot]["nonce"]
+    )
+    with pytest.raises(Denied):
+        gateway.commit_composition(evidence, token, action, interaction)
+    new_evidence = responses(display, controller, action, updated["challenges"])
+    replacement = dict(evidence, **{slot: new_evidence[slot]})
+    assert gateway.commit_composition(replacement, token, action, interaction)["result"] == "committed"
+
+
+def test_dependency_plan_drives_whole_interaction_cancel(case):
+    from modality_trust.dependencies import DependencyPolicy
+
+    gateway, _, challenge_set, _, _, _, *_ = case
+    policy = DependencyPolicy(sight=("display",), tactile=("contact",), interaction=("task",))
+    previous = dict.fromkeys(policy.keys, 1)
+    plan = policy.plan(previous, dict(previous, task=2))
+    assert plan.cancel
+    assert gateway.cancel_interaction(challenge_set["interaction_id"])
+    with pytest.raises(Denied, match="interaction-cancelled"):
+        commit(case)

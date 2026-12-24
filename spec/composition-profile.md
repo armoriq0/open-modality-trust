@@ -93,3 +93,7 @@ this predicate and supplies no downstream permission.
 
 See [conformance](../conformance/README.md) for the executable matrix and
 [the RFC](../docs/rfc-context-bound-handoff.md) for the original proposal.
+
+The advisory [trusted context revision planner](../docs/dependency-planner.md)
+can select slots to invalidate from explicit application-supplied dependencies.
+It does not alter the verifier or grant semantics.
