@@ -331,15 +331,14 @@ def test_slot_changes_are_audience_local_and_do_not_reverse_receipts(setup):
     gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0})
     assert gateway.effects() == [receipt]
 
+
 @pytest.mark.parametrize("affected", [(), ("sight",), ("tactile",), ("sight", "tactile")])
 def test_reacquisition_plan_matches_persisted_fences(setup, affected):
     gateway, action, token, acquire, config = setup
     old = gateway.challenge_set(action)
     evidence = acquire(old)
     if affected:
-        gateway.advance_slot_context(
-            expected_context_revision=0, expected_revisions=dict.fromkeys(affected, 0)
-        )
+        gateway.advance_slot_context(expected_context_revision=0, expected_revisions=dict.fromkeys(affected, 0))
     restarted = CompositionGateway(gateway.database, **config)
     plan = restarted.reacquisition_plan(action, old["interaction_id"])
     assert plan == {
