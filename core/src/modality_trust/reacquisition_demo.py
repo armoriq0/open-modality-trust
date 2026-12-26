@@ -77,9 +77,7 @@ def run_case(affected: tuple[str, ...], strategy: str) -> dict:
                 raise AssertionError("stale evidence produced a receipt")
             if strategy == "full":
                 gateway.cancel_interaction(interaction)
-                fresh = gateway.challenge_set(
-                    action, ttl=initial["challenges"]["sight"]["expires_at"] - now
-                )
+                fresh = gateway.challenge_set(action, ttl=initial["challenges"]["sight"]["expires_at"] - now)
                 interaction = fresh["interaction_id"]
                 proofs = {slot: acquire(slot, fresh["challenges"][slot]) for slot in SLOTS}
             else:
@@ -109,7 +107,9 @@ def run_case(affected: tuple[str, ...], strategy: str) -> dict:
 
 def main():
     rows = [run_case(affected, strategy) for affected in SCENARIOS for strategy in ("full", "selective")]
-    print(json.dumps({"scope": "generated local channels; logical clock; counts only", "cases": rows}, indent=2))
+    print(
+        json.dumps({"scope": "generated local channels; logical clock; counts only", "cases": rows}, indent=2)
+    )
 
 
 if __name__ == "__main__":
