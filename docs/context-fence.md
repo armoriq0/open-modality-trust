@@ -134,3 +134,30 @@ revision, revocation, grant and deadline under the existing write lock.
 This is the persisted-state counterpart to the advisory named-dependency
 planner; it does not infer dependencies, observe physical changes or provide
 external-effect atomicity.
+
+## Executable comparison with full reacquisition
+
+After `make install`, run from the umbrella root:
+
+```sh
+python -m modality_trust.reacquisition_demo
+python -m pytest -q core/tests/test_reacquisition_demo.py
+```
+
+The demo executes eight isolated local interactions: no reported change, sight
+only, tactile only and both slots, each under full or selective reacquisition.
+Both strategies use the same exact action, permission profile, logical time and
+original deadline. Full reacquisition cancels the old set and obtains both
+proofs; selective reacquisition consumes the persisted refresh plan and obtains
+only affected proofs. Both use real QR raster encoding/decoding and generated
+force traces. After a reported change, a restart and a stale-pair submission
+precede recovery; the stale pair must also fail against the refreshed set.
+Both strategies must produce exactly one receipt and reject replay.
+
+The output counts actual successful adapter invocations, including the initial
+two acquisitions, and records which original proofs were retained. It does not
+measure physical acquisition latency, sensor truth or real-world workloads.
+The keys and SQLite databases are temporary; no recorded benchmark is modified.
+This complements PR #9's synthetic longitudinal dependency experiment, rather
+than repeating its cost model. Dual-slot refresh is sequential until the batch
+integration (PR #10) lands; the verifier still denies intermediate stale sets.
