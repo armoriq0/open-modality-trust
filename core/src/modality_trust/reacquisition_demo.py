@@ -155,7 +155,11 @@ def main():
     ]
     print(
         json.dumps(
-            {"scope": "generated local channels; logical clock; counts only", "cases": rows, "traces": traces},
+            {
+                "scope": "generated local channels; logical clock; counts only",
+                "cases": rows,
+                "traces": traces,
+            },
             indent=2,
         )
     )
