@@ -161,3 +161,25 @@ The keys and SQLite databases are temporary; no recorded benchmark is modified.
 This complements PR #9's synthetic longitudinal dependency experiment, rather
 than repeating its cost model. Dual-slot refresh is sequential until the batch
 integration (PR #10) lands; the verifier still denies intermediate stale sets.
+
+
+## Longitudinal checkpoint comparison
+
+The same command now also emits a separate `traces` array. Each trace reports
+every trusted context notification durably, restarts the verifier, and attempts
+the stale pair before acquiring at a checkpoint. Multiple changes to one slot
+between checkpoints coalesce into one replacement acquisition. Both the full
+and selective strategies receive the same notifications and acquire at the same
+checkpoints, including empty checkpoints. The original deadline is fixed; each
+trace ends in one receipt and rejects replay.
+
+The three deterministic traces cover repeated sight updates before a checkpoint,
+alternating updates across checkpoints, and a shared update followed by a
+tactile update. The output includes per-checkpoint acquisition counts, totals
+and stale-probe counts. This evaluates actual adapter invocation counts under
+reported logical changes, not the cost model in PR #9. It does not claim that
+a deferred acquisition is appropriate when an action must be committed earlier,
+nor that context notifications are authenticated or complete. The sample clock
+advances one tick per notification, and the trace is bounded by the original
+30-tick challenge lifetime. No new physical-channel or production measurements
+are claimed. Run the focused tests above to reproduce the comparison.
