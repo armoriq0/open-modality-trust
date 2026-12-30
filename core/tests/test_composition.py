@@ -682,3 +682,113 @@ def test_concurrent_refresh_and_commit_are_serialized(case):
     assert refreshed != committed
     assert len(gateway.effects()) == int(committed)
     assert state(gateway)["grants"] == [(int(committed),)]
+
+
+def batch_nonces(challenge_set):
+    return {m: c["nonce"] for m, c in challenge_set["challenges"].items()}
+
+
+def test_batch_refresh_retires_both_legs(case):
+    gateway, action, original, _, evidence, now, display, controller, _ = case
+    now[0] += 5
+    new = gateway.refresh_challenges(
+        action, original["interaction_id"], expected_nonces=batch_nonces(original)
+    )
+    assert new["interaction_id"] == original["interaction_id"]
+    assert new["profile_digest"] == original["profile_digest"]
+    for modality, challenge in new["challenges"].items():
+        old = original["challenges"][modality]
+        assert challenge["nonce"] != old["nonce"]
+        assert challenge["issued_at"] == now[0]
+        assert challenge["expires_at"] == old["expires_at"]
+    assert len(set(batch_nonces(new).values())) == 2
+    assert state(gateway) == {
+        "interactions": [(0,)],
+        "challenges": [(1,), (1,), (0,), (0,)],
+        "grants": [(0,)],
+    }
+    fresh = responses(display, controller, action, new["challenges"])
+    for modality in new["challenges"]:
+        with pytest.raises(Denied, match="challenge-set-mismatch"):
+            commit(case, evidence={**fresh, modality: evidence[modality]})
+    restarted = CompositionGateway(
+        gateway.database,
+        audience=gateway.audience,
+        attesters=gateway.attesters,
+        delegators=gateway.delegators,
+        clock=gateway.clock,
+    )
+    restarted.commit_composition(fresh, case[3], action, original["interaction_id"])
+    assert len(restarted.effects()) == 1
+
+
+@pytest.mark.parametrize("stale", ["sight", "tactile"])
+def test_batch_refresh_stale_slot_rejects_entire_batch(case, stale):
+    gateway, action, original, *_ = case
+    current = gateway.refresh_challenge(
+        action, original["interaction_id"], stale, expected_nonce=batch_nonces(original)[stale]
+    )
+    before = state(gateway)
+    with pytest.raises(Denied, match="challenge-replaced"):
+        gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(original))
+    assert state(gateway) == before
+    # Neither current slot was retired by the failed batch.
+    gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(current))
+
+
+@pytest.mark.parametrize("invalid", [{}, {"voice": "nonce"}, {"sight": ""}, ["sight"]])
+def test_batch_refresh_rejects_invalid_selection(case, invalid):
+    gateway, action, original, *_ = case
+    before = state(gateway)
+    with pytest.raises(ValueError):
+        gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=invalid)
+    assert state(gateway) == before
+    commit(case)
+
+
+def test_batch_refresh_second_insert_failure_rolls_back_both(case):
+    gateway, action, original, *_ = case
+    before = state(gateway)
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_second_refresh BEFORE INSERT ON challenges "
+            "WHEN (SELECT count(*) FROM challenges WHERE consumed=1) = 2 "
+            "BEGIN SELECT RAISE(ABORT, 'fail second insert'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="fail second insert"):
+        gateway.refresh_challenges(action, original["interaction_id"], expected_nonces=batch_nonces(original))
+    assert state(gateway) == before
+    commit(case)
+
+
+def test_batch_refresh_and_commit_are_serialized(case):
+    gateway, action, original, *_ = case
+    barrier = threading.Barrier(2)
+
+    def refresh():
+        barrier.wait(timeout=10)
+        try:
+            gateway.refresh_challenges(
+                action, original["interaction_id"], expected_nonces=batch_nonces(original)
+            )
+            return True
+        except Denied as error:
+            assert str(error) == "unknown-or-consumed-interaction"
+            return False
+
+    def attempt():
+        barrier.wait(timeout=10)
+        try:
+            commit(case)
+            return True
+        except Denied as error:
+            assert str(error) in {"challenge-set-mismatch", "unknown-or-consumed-interaction"}
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        refresh_result, commit_result = pool.submit(refresh), pool.submit(attempt)
+        refreshed, committed = refresh_result.result(), commit_result.result()
+    assert refreshed != committed
+    assert len(gateway.effects()) == int(committed)
+    assert state(gateway)["grants"] == [(int(committed),)]
+    assert state(gateway)["challenges"] == ([(1,), (1,), (0,), (0,)] if refreshed else [(1,), (1,)])
