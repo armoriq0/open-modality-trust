@@ -81,10 +81,22 @@ the previous set. A replacement does not extend the evidence lifetime or
 authorize execution. Both proofs and the original independent grant are fully
 verified again at commit, including current revocation and expiry.
 
+For a context change affecting multiple slots within the same exact profile,
+`gateway.refresh_challenges(action, interaction_id, expected_nonces={...})`
+accepts a nonempty map of affected modalities to their current nonces. It
+compares every selected nonce before changing any state, retires all selected
+challenges and inserts their replacements in one transaction. A stale slot or
+failure during any insert rolls back the entire batch. The single-leg method
+uses this same path. No intermediate state with only one affected leg retired
+is visible to a concurrent commit. The original deadline, profile and grant
+are unchanged; all proofs are still checked at commit.
+
 This is explicit selective reacquisition, not automatic dependency inference.
 Only a trusted application that knows the other observation remains relevant
-may refresh one leg. If the action, policy, shared context or other dependency
-changes, cancel the whole interaction and obtain fresh evidence as appropriate.
+may refresh one leg. If the action, policy or interaction identity must change, cancel the whole
+interaction. Refresh all affected slots together only when the trusted
+application knows that the same exact interaction/profile remains applicable;
+otherwise cancel rather than guess.
 In a same-profile two-leg case this can reduce reacquisition from two new proofs
 to one; this is a structural count, not a measured physical-channel performance
 gain. Arbitrary modality predicates remain unsupported. Voice can use

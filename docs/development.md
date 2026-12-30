@@ -7,7 +7,7 @@ explicitly enters a modality. Python 3.11+ is required. Read the
 ## Clone, install and check
 
 ```sh
-git clone --recurse-submodules https://github.com/ketanbj/open-modality-trust.git
+git clone --recurse-submodules https://github.com/armoriq0/open-modality-trust.git
 cd open-modality-trust
 python3 -m venv .venv
 source .venv/bin/activate
@@ -18,9 +18,13 @@ make demo
 make demo-composition
 ```
 
-For an existing clone, initialize exact pinned checkouts with:
+For an existing clone from before the repository ownership transfer, update its origin
+(if `origin` is the upstream remote), synchronize the submodule URLs after
+pulling the updated `.gitmodules`, and initialize exact pinned checkouts:
 
 ```sh
+git remote set-url origin https://github.com/armoriq0/open-modality-trust.git
+git submodule sync --recursive
 git submodule update --init --recursive
 ```
 

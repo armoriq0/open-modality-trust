@@ -30,6 +30,6 @@ Acceptance criteria: valid fresh conjunctive evidence plus a valid grant produce
 3. OpenAVT maps protected authenticated voice request context to the profile using an explicit adapter and independent authorization, with replay/relay limits documented. Voice remains outside the initial two-modality predicate.
 4. Update umbrella pins and run cross-repository conformance only after compatible child changes land.
 
-Related workspaces: https://github.com/ketanbj/openast, https://github.com/ketanbj/openatt, https://github.com/ketanbj/openavt.
+Related workspaces: https://github.com/armoriq0/openast, https://github.com/armoriq0/openatt, https://github.com/armoriq0/openavt.
 
 Open questions: policy versioning and migration, whether evidence can be selectively reacquired without weakening the complete binding, and how to account for transport/channel assumptions in cross-modality inference. No novelty or experimental outcome is asserted yet.
