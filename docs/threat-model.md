@@ -35,3 +35,8 @@ write lock. A cancellation tombstone survives restart and rejects both old
 evidence legs even while their signatures and grant remain current. It does not
 revoke owner permission, invalidate other interactions, detect physical context
 changes, or reverse an already committed receipt.
+
+The advisory dependency planner trusts a complete fixed dependency declaration and
+monotonic context revisions from the application. Missing or inconsistent revision
+snapshots require cancellation. The planner cannot detect omitted dependencies or
+unreported changes and does not make context updates atomic with receipt commit.

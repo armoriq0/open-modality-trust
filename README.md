@@ -95,7 +95,7 @@ runnable implementations, attack cases, strong controls, and reproducible eviden
 | Component | Implemented capability | Current evaluation |
 | --- | --- | --- |
 | [Shared core](core/README.md) | Exact-action binding, modality-specific issuer keys, separate one-use grants, durable revocation and replay state, transactional local receipts | Shared conformance and concurrency tests |
-| [OpenAVT](https://github.com/ketanbj/openavt) | Protected structured requests carried through voice audio, with delegated permission checks | Experimental local voice implementation |
+| [OpenAVT](https://github.com/armoriq0/openavt) | Protected structured requests carried through voice audio, with delegated permission checks | Experimental local voice implementation |
 | [OpenAST](modalities/openast/README.md) | Signed visual statements encoded and decoded through actual QR images | 280 generated-image trials and 600 scripted policy checks |
 | [OpenATT](modalities/openatt/README.md) | Signed controller reports, bounded force-trace processing, and contact-pattern checks | 240 generated-force trials and 640 scripted policy checks |
 
@@ -117,7 +117,7 @@ Requires Python 3.11+. The demos use generated inputs and ephemeral keys; no API
 key, cloud account, or hardware is required. Clone the workspace:
 
 ```sh
-git clone --recurse-submodules https://github.com/ketanbj/open-modality-trust.git
+git clone --recurse-submodules https://github.com/armoriq0/open-modality-trust.git
 cd open-modality-trust
 python3 -m venv .venv
 source .venv/bin/activate
