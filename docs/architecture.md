@@ -36,3 +36,13 @@ as submodules, keeping their histories and release cycles separate.
 Guarantees are not interchangeable: message identity, freshness, physical
 association, delegated permission and human consent require distinct evidence.
 Any unsupported guarantee must remain unsupported after a handoff.
+
+The v2 verifier also offers a [durable whole-context fence](context-fence.md).
+A trusted logical context advance and receipt insertion share the SQLite write
+lock. This conservatively invalidates all outstanding v2 compositions for one
+audience without changing owner permission or authenticating external context.
+
+The logical context fence can invalidate a whole interaction or a known subset
+of the two slots without changing the wire profile. See
+[context fencing](context-fence.md) for transactional semantics, upgrade
+requirements and the trusted application's responsibility for complete updates.

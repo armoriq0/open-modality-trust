@@ -109,3 +109,9 @@ See [conformance](../conformance/README.md) for the executable matrix and
 The advisory [trusted context revision planner](../docs/dependency-planner.md)
 can select slots to invalidate from explicit application-supplied dependencies.
 It does not alter the verifier or grant semantics.
+
+The opt-in logical whole-context and selective slot revision fences are
+specified in [context fencing](../docs/context-fence.md). They are verifier
+state, not signed claims or new permission. A stale slot must be refreshed
+before either proof can authorize the conjunction, and a whole-context advance
+requires a new interaction.
