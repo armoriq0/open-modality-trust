@@ -98,9 +98,9 @@ A stale snapshot may optionally be rejected at issuance with
 The trusted application must report all affected slots atomically; if unsure,
 advance the whole context. A complete named-dependency registry and its
 integration with the advisory planner are not implemented here.
-The pending atomic batch refresh integration must update every selected slot
-binding within its existing refresh transaction, retaining the whole-context
-fence and the existing nonce checks.
+The batch refresh integration from PR #10 is reconciled here with the slot
+fences: every selected slot binding is updated within the same refresh
+transaction, retaining the whole-context fence and all nonce checks.
 
 On upgrade from the whole-context-only implementation, interactions missing
 slot bindings fail closed at commit and refresh; reacquire a new set. Mixed
@@ -114,9 +114,16 @@ logical slot revisions in one SQLite read snapshot:
 
 ```python
 plan = gateway.reacquisition_plan(action, old["interaction_id"])
-for slot, inputs in plan["refresh"].items():
-    current = gateway.refresh_challenge(action, old["interaction_id"], slot, **inputs)
-    # Acquire the replacement proof for current["challenges"][slot].
+refresh = plan["refresh"]
+if refresh:
+    current = gateway.refresh_challenges(
+        action, old["interaction_id"],
+        expected_nonces={slot: inputs["expected_nonce"] for slot, inputs in refresh.items()},
+        expected_slot_revisions={
+            slot: inputs["expected_slot_revision"] for slot, inputs in refresh.items()
+        },
+    )
+    # Acquire replacement proofs only for the selected slots.
 ```
 
 The plan identifies only stale logical slot bindings and returns the nonce
@@ -127,9 +134,14 @@ not that any proof or permission is currently valid. Cancelled, consumed,
 expired, foreign-audience, whole-context-stale and policy-mismatched sets are
 denied; a new interaction may be necessary. A plan is not a lease: a concurrent
 advance or refresh can invalidate its inputs. Obtain a new plan on a stale
-compare-and-swap result; if both slots need refresh, the individual updates
-are not a batch transaction. The final commit still checks every proof,
-revision, revocation, grant and deadline under the existing write lock.
+compare-and-swap result. The batch requires a nonempty nonce map and, when
+provided, a revision map covering exactly those slots. All comparisons precede
+mutation; nonce retirement, replacement insertion, interaction and slot-binding
+updates commit together. A failed comparison or storage error changes nothing.
+The single-slot SDK delegates to the batch implementation. A subset refresh
+leaves unselected bindings unchanged; stale unselected slots still block commit.
+The final commit still checks every proof, revision, revocation, grant and
+deadline under the existing write lock.
 
 This is the persisted-state counterpart to the advisory named-dependency
 planner; it does not infer dependencies, observe physical changes or provide
@@ -159,8 +171,9 @@ two acquisitions, and records which original proofs were retained. It does not
 measure physical acquisition latency, sensor truth or real-world workloads.
 The keys and SQLite databases are temporary; no recorded benchmark is modified.
 This complements PR #9's synthetic longitudinal dependency experiment, rather
-than repeating its cost model. Dual-slot refresh is sequential until the batch
-integration (PR #10) lands; the verifier still denies intermediate stale sets.
+than repeating its cost model. Selective checkpoints now rotate all affected
+challenges and their durable bindings in one transaction, before acquiring
+replacement proofs. This changes transaction boundaries, not acquisition counts.
 
 
 ## Longitudinal checkpoint comparison

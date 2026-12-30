@@ -103,8 +103,16 @@ def run_trace(checkpoints: tuple[tuple[tuple[str, ...], ...], ...], strategy: st
                     plan = gateway.reacquisition_plan(action, interaction)
                     if plan["expires_at"] != deadline:
                         raise AssertionError("deadline changed")
-                    for slot, inputs in plan["refresh"].items():
-                        fresh = gateway.refresh_challenge(action, interaction, slot, **inputs)
+                    refresh = plan["refresh"]
+                    fresh = gateway.refresh_challenges(
+                        action,
+                        interaction,
+                        expected_nonces={slot: inputs["expected_nonce"] for slot, inputs in refresh.items()},
+                        expected_slot_revisions={
+                            slot: inputs["expected_slot_revision"] for slot, inputs in refresh.items()
+                        },
+                    )
+                    for slot in refresh:
                         proofs[slot] = acquire(slot, fresh["challenges"][slot])
                 if any(challenge["expires_at"] != deadline for challenge in fresh["challenges"].values()):
                     raise AssertionError("deadline changed")

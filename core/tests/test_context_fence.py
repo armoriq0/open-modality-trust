@@ -429,3 +429,112 @@ def test_empty_plan_does_not_authorize_revoked_grant(setup):
     with pytest.raises(Denied):
         gateway.commit_composition(evidence, token, action, old["interaction_id"])
     assert not gateway.effects()
+
+
+def batch_inputs(plan):
+    return {
+        "expected_nonces": {slot: inputs["expected_nonce"] for slot, inputs in plan["refresh"].items()},
+        "expected_slot_revisions": {
+            slot: inputs["expected_slot_revision"] for slot, inputs in plan["refresh"].items()
+        },
+    }
+
+
+@pytest.mark.parametrize("failure", ["nonce", "revision", "second-insert", "binding"])
+def test_batch_refresh_failure_is_atomic(setup, failure):
+    gateway, action, token, acquire, config = setup
+    old = gateway.challenge_set(action)
+    interaction = old["interaction_id"]
+    evidence = acquire(old)
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0, "tactile": 0})
+    plan = gateway.reacquisition_plan(action, interaction)
+    inputs = batch_inputs(plan)
+    error, reason = Denied, ""
+    if failure == "nonce":
+        inputs["expected_nonces"]["tactile"] = inputs["expected_nonces"]["sight"]
+        reason = "challenge-replaced"
+    elif failure == "revision":
+        inputs["expected_slot_revisions"]["tactile"] = 0
+        reason = "slot-context-revision-mismatch"
+    else:
+        error, reason = sqlite3.IntegrityError, "fail"
+        with sqlite3.connect(gateway.database) as connection:
+            if failure == "second-insert":
+                connection.execute(
+                    "CREATE TRIGGER fail_batch BEFORE INSERT ON challenges "
+                    "WHEN (SELECT count(*) FROM challenges)=3 "
+                    "BEGIN SELECT RAISE(ABORT, 'fail'); END;"
+                )
+            else:
+                connection.execute(
+                    "CREATE TRIGGER fail_batch BEFORE UPDATE ON composition_slot_bindings "
+                    "BEGIN SELECT RAISE(ABORT, 'fail'); END;"
+                )
+    with pytest.raises(error, match=reason):
+        gateway.refresh_challenges(action, interaction, **inputs)
+    restarted = CompositionGateway(gateway.database, **config)
+    assert restarted.reacquisition_plan(action, interaction) == plan
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT consumed FROM challenges").fetchall() == [(0,), (0,)]
+        assert connection.execute("SELECT consumed FROM grants").fetchall() == [(0,)]
+        connection.execute("DROP TRIGGER IF EXISTS fail_batch")
+    with pytest.raises(Denied, match="interaction-slot-context-stale"):
+        restarted.commit_composition(evidence, token, action, interaction)
+    fresh = restarted.refresh_challenges(action, interaction, **batch_inputs(plan))
+    assert fresh["interaction_id"] == interaction
+    assert all(
+        fresh["challenges"][slot]["expires_at"] == old["challenges"][slot]["expires_at"]
+        and fresh["challenges"][slot]["nonce"] != old["challenges"][slot]["nonce"]
+        for slot in ("sight", "tactile")
+    )
+    restarted = CompositionGateway(gateway.database, **config)
+    assert restarted.reacquisition_plan(action, interaction)["refresh"] == {}
+    with pytest.raises(Denied, match="challenge-set-mismatch"):
+        restarted.commit_composition(evidence, token, action, interaction)
+    receipt = restarted.commit_composition(acquire(fresh), token, action, interaction)
+    assert restarted.effects() == [receipt]
+    with pytest.raises(Denied):
+        restarted.commit_composition(acquire(fresh), token, action, interaction)
+
+
+@pytest.mark.parametrize("revisions", [{}, {"sight": 1}, {"sight": 1, "tactile": True}])
+def test_batch_refresh_requires_matching_revision_map(setup, revisions):
+    gateway, action, _, _, _ = setup
+    old = gateway.challenge_set(action)
+    interaction = old["interaction_id"]
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0, "tactile": 0})
+    plan = gateway.reacquisition_plan(action, interaction)
+    with pytest.raises(ValueError):
+        gateway.refresh_challenges(
+            action,
+            interaction,
+            expected_nonces=batch_inputs(plan)["expected_nonces"],
+            expected_slot_revisions=revisions,
+        )
+    assert gateway.reacquisition_plan(action, interaction) == plan
+
+
+def test_concurrent_batch_refresh_has_one_winner(setup):
+    gateway, action, token, acquire, _ = setup
+    old = gateway.challenge_set(action)
+    interaction = old["interaction_id"]
+    gateway.advance_slot_context(expected_context_revision=0, expected_revisions={"sight": 0, "tactile": 0})
+    inputs = batch_inputs(gateway.reacquisition_plan(action, interaction))
+    barrier = threading.Barrier(2)
+
+    def refresh(_):
+        barrier.wait(timeout=10)
+        try:
+            return gateway.refresh_challenges(action, interaction, **inputs)
+        except Denied as error:
+            assert str(error) == "challenge-replaced"
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        winners = [result for result in pool.map(refresh, range(2)) if result is not None]
+    assert len(winners) == 1
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM challenges").fetchone() == (4,)
+    assert gateway.reacquisition_plan(action, interaction)["refresh"] == {}
+    receipt = gateway.commit_composition(acquire(winners[0]), token, action, interaction)
+    assert gateway.effects() == [receipt]

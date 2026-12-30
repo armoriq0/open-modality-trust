@@ -513,12 +513,47 @@ class CompositionGateway(Gateway):
         prevents stale invalidation requests from retiring a newer challenge.
         Unchanged evidence must still be independently appraised at commit.
         """
-        identifier(interaction_id)
-        identifier(expected_nonce)
         if type(modality) is not str or modality not in MODALITIES:
             raise ValueError("unsupported modality")
-        if expected_slot_revision is not None:
-            integer(expected_slot_revision)
+        return self.refresh_challenges(
+            action,
+            interaction_id,
+            expected_nonces={modality: expected_nonce},
+            expected_slot_revisions=(
+                None if expected_slot_revision is None else {modality: expected_slot_revision}
+            ),
+        )
+
+    def refresh_challenges(
+        self,
+        action: Action,
+        interaction_id: str,
+        *,
+        expected_nonces: dict[str, str],
+        expected_slot_revisions: dict[str, int] | None = None,
+    ) -> dict:
+        """Atomically replace selected challenges and bind current slot revisions.
+
+        Every supplied nonce and revision must still match. An omitted revision
+        map retains the trusted single-slot API's unconditional revision binding.
+        This operation does not appraise evidence or authorize a receipt.
+        """
+        identifier(interaction_id)
+        if type(expected_nonces) is not dict or not expected_nonces:
+            raise ValueError("a nonempty expected nonce map is required")
+        expected_nonces = dict(expected_nonces)
+        if not set(expected_nonces) <= MODALITIES:
+            raise ValueError("unsupported modality")
+        for nonce in expected_nonces.values():
+            identifier(nonce)
+        if expected_slot_revisions is not None:
+            if type(expected_slot_revisions) is not dict:
+                raise ValueError("expected slot revisions must be a map")
+            expected_slot_revisions = dict(expected_slot_revisions)
+            if set(expected_slot_revisions) != set(expected_nonces):
+                raise ValueError("expected revisions must match selected modalities")
+            for revision in expected_slot_revisions.values():
+                integer(revision)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -537,12 +572,13 @@ class CompositionGateway(Gateway):
             self._require_current_context(connection, interaction_id)
             bound = self._bound_slots(connection, interaction_id)
             slots = self._slot_revisions(connection)
-            if expected_slot_revision is not None and slots[modality] != expected_slot_revision:
+            if expected_slot_revisions is not None and any(
+                slots[slot] != revision for slot, revision in expected_slot_revisions.items()
+            ):
                 raise Denied("slot-context-revision-mismatch")
             current = unpack(row[0])
             challenges = current["challenges"]
-            old = challenges[modality]
-            if old["nonce"] != expected_nonce:
+            if any(challenges[slot]["nonce"] != nonce for slot, nonce in expected_nonces.items()):
                 raise Denied("challenge-replaced")
             now = integer(self.clock())
             for challenge in challenges.values():
@@ -553,22 +589,24 @@ class CompositionGateway(Gateway):
                 ).fetchone()
                 if stored is None or stored[0] != canonical(challenge) or stored[1]:
                     raise Denied("unknown-or-consumed-challenge")
-            nonce = secrets.token_hex(16)
-            while (
-                nonce == interaction_id
-                or connection.execute("SELECT 1 FROM challenges WHERE nonce=?", (nonce,)).fetchone()
-            ):
+            for modality, expected_nonce in sorted(expected_nonces.items()):
+                old = challenges[modality]
                 nonce = secrets.token_hex(16)
-            replacement = dict(old, nonce=nonce, issued_at=now)
-            challenges[modality] = replacement
-            connection.execute("UPDATE challenges SET consumed=1 WHERE nonce=?", (expected_nonce,))
-            connection.execute(
-                "INSERT INTO challenges(nonce, document) VALUES (?, ?)", (nonce, canonical(replacement))
-            )
+                while (
+                    nonce == interaction_id
+                    or connection.execute("SELECT 1 FROM challenges WHERE nonce=?", (nonce,)).fetchone()
+                ):
+                    nonce = secrets.token_hex(16)
+                replacement = dict(old, nonce=nonce, issued_at=now)
+                challenges[modality] = replacement
+                connection.execute("UPDATE challenges SET consumed=1 WHERE nonce=?", (expected_nonce,))
+                connection.execute(
+                    "INSERT INTO challenges(nonce, document) VALUES (?, ?)", (nonce, canonical(replacement))
+                )
+                bound[modality] = slots[modality]
             connection.execute(
                 "UPDATE interactions SET document=? WHERE id=?", (canonical(current), interaction_id)
             )
-            bound[modality] = slots[modality]
             connection.execute(
                 "UPDATE composition_slot_bindings SET document=? WHERE interaction_id=? AND audience=?",
                 (canonical(bound), interaction_id, self.audience),
