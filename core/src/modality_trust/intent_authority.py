@@ -48,9 +48,7 @@ def collect_order_action(principal: str, order_id: str) -> Action:
     )
 
 
-def issue_local_intent(
-    signer: Signer, action: Action, audience: str, *, now: int, ttl: int = 60
-) -> bytes:
+def issue_local_intent(signer: Signer, action: Action, audience: str, *, now: int, ttl: int = 60) -> bytes:
     """Synthetic issuer helper; never expose this to an agent or observation signer."""
     start = integer(now)
     end = integer(start + integer(ttl, 1, MAX_TTL))
