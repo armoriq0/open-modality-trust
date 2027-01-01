@@ -20,3 +20,6 @@ Each pinned modality has its own README, documentation map, Makefile and agent
 instructions. OpenAVT's protected voice transport is independent. OpenAST/OpenATT
 use the shared local profile; a common project name does not imply cross-modal
 wire compatibility or a general composition guarantee.
+
+See [opt-in intent authority](intent-authority.md) for the separate local reference
+provider and its pickup-only fixture.
